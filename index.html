@@ -1,0 +1,773 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D 全壘打挑戰賽</title>
+    <!-- 載入 Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- 載入 Three.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            font-family: 'Inter', sans-serif;
+            background-color: #0f172a;
+        }
+        #game-container {
+            width: 100vw;
+            height: 100vh;
+            position: relative;
+        }
+        canvas {
+            display: block;
+        }
+    </style>
+</head>
+<body>
+    <div id="game-container">
+        <!-- 頂層 HUD (使用 Tailwind CSS) -->
+        <div id="hud" class="absolute top-0 left-0 w-full p-4 flex justify-between z-10 pointer-events-none">
+            <div class="bg-white/80 p-3 rounded-xl shadow-lg">
+                <div id="score-display" class="text-xl font-bold text-gray-800">得分: 0</div>
+                <!-- 調整顯示 B-S-O 及壘包狀態 -->
+                <div id="outs-display" class="text-lg font-medium text-red-600">好壞球: 0-0 | 壘包: ▢ ▢ ▢ | 出局: 0 / 3</div>
+            </div>
+        </div>
+
+        <!-- 訊息區 (用於投球開始、結果、以及跑壘決策) -->
+        <div id="message-area" class="absolute inset-0 flex items-center justify-center bg-black/70 z-20">
+            <div id="message-content" class="bg-yellow-100 p-8 rounded-xl shadow-2xl text-center max-w-sm pointer-events-auto">
+                <h1 class="text-3xl font-extrabold text-blue-700 mb-4">3D 全壘打挑戰賽</h1>
+                <p class="text-lg text-gray-700 mb-4">按下 **空白鍵** 或 **點擊畫面** 揮棒！</p>
+                <p class="text-sm text-gray-500 mb-4">目標：選好球、揮準棒，擊出全壘打！</p>
+                <button id="start-button" class="px-8 py-3 bg-blue-600 text-white font-bold text-xl rounded-lg hover:bg-blue-700 transition duration-300">開始投球</button>
+            </div>
+        </div>
+
+        <!-- 遊戲結束訊息 (隱藏) -->
+        <div id="game-over-area" class="absolute inset-0 flex items-center justify-center bg-black/80 z-30 hidden">
+            <div class="bg-red-100 p-10 rounded-xl shadow-2xl text-center max-w-md">
+                <h2 class="text-4xl font-extrabold text-red-700 mb-4">遊戲結束！</h2>
+                <div id="final-score" class="text-5xl font-extrabold text-yellow-500 mb-6">最終得分: 0</div>
+                <button id="restart-button" class="px-8 py-3 bg-green-600 text-white font-bold text-xl rounded-lg hover:bg-green-700 transition duration-300 pointer-events-auto">重新挑戰</button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // DOM 元素
+        const container = document.getElementById('game-container');
+        const messageArea = document.getElementById('message-area');
+        const messageContent = document.getElementById('message-content');
+        const gameOverArea = document.getElementById('game-over-area');
+        const startButton = document.getElementById('start-button');
+        const restartButton = document.getElementById('restart-button');
+        const scoreDisplay = document.getElementById('score-display');
+        const outsDisplay = document.getElementById('outs-display');
+        const finalScoreDisplay = document.getElementById('final-score');
+
+        // Three.js 基本設定
+        let scene, camera, renderer;
+        let ball, plate, pitcherMound, bat; 
+        let runners = []; // 跑者 3D 模型的陣列 [1st, 2nd, 3rd]
+        
+        // 遊戲狀態變數
+        let score = 0;
+        let outs = 0;
+        let balls = 0; // 壞球數
+        let strikes = 0; // 好球數
+        let bases = [false, false, false]; // 壘包狀態 [1st, 2nd, 3rd]
+        
+        let isGameRunning = false;
+        let isPitching = false;
+        let isSwinging = false;
+        let pitchStartTime = 0;
+        let currentPitchDuration = 0;
+        let animationFrameId; 
+        let pendingHitRuns = 0; // 暫存基礎推進後的分數
+
+        // 盜壘參數
+        const STOLEN_BASE_SUCCESS_RATE = 0.6; // 60% 成功機率
+
+        // 投球變化球效果參數
+        let pitchEndX = 0; 
+        let pitchBreakX = 0;
+        let pitchEndY = 1.5; 
+
+        // 遊戲參數
+        const PLAYER_Z = 5; // 打者/本壘板的 Z 座標
+        const PITCHER_Z = -50; // 投手丘的 Z 座標
+        const MIN_PITCH_DURATION = 1500; 
+        const MAX_PITCH_DURATION = 2500; 
+        
+        // 擊球區間 (甜密點判定)
+        const HIT_ZONE_START_Z = PLAYER_Z - 1.5; 
+        const HIT_ZONE_END_Z = PLAYER_Z + 0.5; 
+        
+        // 好球區參數 (Strike Zone) 
+        const STRIKE_ZONE_X = 0.8; 
+        const STRIKE_ZONE_Y_TOP = 2.4; 
+        const STRIKE_ZONE_Y_BOTTOM = 0.8; 
+
+        const BALL_RADIUS = 0.5;
+
+        // 壘包位置 (模擬鑽石形狀)
+        const BASE_POSITIONS = [
+            new THREE.Vector3(5, 0.2, 0),    // 1st Base
+            new THREE.Vector3(0, 0.2, -5),   // 2nd Base
+            new THREE.Vector3(-5, 0.2, 0)    // 3rd Base
+        ];
+        
+        // 初始化 Three.js 場景
+        function initThreeJS() {
+            // 場景
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x87CEEB); 
+
+            // 攝影機
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.set(0, 3, PLAYER_Z + 5); 
+            camera.lookAt(new THREE.Vector3(0, 1.5, PLAYER_Z)); 
+
+            // 渲染器
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.shadowMap.enabled = true;
+            container.appendChild(renderer.domElement);
+            
+            // 光源
+            const ambientLight = new THREE.AmbientLight(0xffffff, 0.5);
+            scene.add(ambientLight);
+            
+            const directionalLight = new THREE.DirectionalLight(0xffffff, 0.8);
+            directionalLight.position.set(5, 10, 7);
+            directionalLight.castShadow = true;
+            scene.add(directionalLight);
+
+            // 建立棒球場
+            createField();
+            
+            // 建立球
+            const ballGeometry = new THREE.SphereGeometry(BALL_RADIUS, 16, 16);
+            const ballMaterial = new THREE.MeshLambertMaterial({ color: 0xff0000 }); 
+            ball = new THREE.Mesh(ballGeometry, ballMaterial);
+            ball.castShadow = true;
+            ball.visible = false;
+            scene.add(ball);
+
+            // 建立球棒 (Bat)
+            const batGeometry = new THREE.CylinderGeometry(0.05, 0.1, 3, 16); 
+            const batMaterial = new THREE.MeshLambertMaterial({ color: 0x654321 }); 
+            const batMesh = new THREE.Mesh(batGeometry, batMaterial);
+            batMesh.rotation.z = Math.PI / 2; 
+            batMesh.position.x = 1.5; 
+            
+            bat = new THREE.Group();
+            bat.add(batMesh);
+            
+            bat.position.set(-1, 1.2, PLAYER_Z + 0.5); 
+            bat.rotation.order = 'YXZ'; 
+            bat.rotation.y = -Math.PI * 0.8; 
+            bat.rotation.x = Math.PI * 0.1; 
+            
+            scene.add(bat);
+
+            // 建立跑者模型
+            createRunners();
+            
+            // 監聽視窗大小變化
+            window.addEventListener('resize', onWindowResize);
+        }
+
+        // 建立場景元素
+        function createField() {
+            // 草地 (Field)
+            const fieldGeometry = new THREE.PlaneGeometry(100, 100);
+            const fieldMaterial = new THREE.MeshLambertMaterial({ color: 0x4ade80 }); // 草地綠
+            const field = new THREE.Mesh(fieldGeometry, fieldMaterial);
+            field.rotation.x = -Math.PI / 2; 
+            field.receiveShadow = true;
+            scene.add(field);
+
+            // 本壘板 (Home Plate)
+            const plateGeometry = new THREE.BoxGeometry(2, 0.1, 2);
+            const plateMaterial = new THREE.MeshLambertMaterial({ color: 0xffffff });
+            plate = new THREE.Mesh(plateGeometry, plateMaterial);
+            plate.position.set(0, 0.05, PLAYER_Z);
+            plate.receiveShadow = true;
+            scene.add(plate);
+            
+            // 投手丘 (Pitcher's Mound)
+            const moundGeometry = new THREE.CylinderGeometry(3, 3, 0.5, 32);
+            const moundMaterial = new THREE.MeshLambertMaterial({ color: 0xa87f5d }); 
+            pitcherMound = new THREE.Mesh(moundGeometry, moundMaterial);
+            pitcherMound.position.set(0, 0.25, PITCHER_Z);
+            pitcherMound.receiveShadow = true;
+            scene.add(pitcherMound);
+        }
+
+        // 建立 3D 跑者標記
+        function createRunners() {
+            const runnerGeometry = new THREE.SphereGeometry(0.3, 12, 12);
+            const runnerMaterial = new THREE.MeshLambertMaterial({ color: 0xffa500 }); // 橘色
+            
+            BASE_POSITIONS.forEach((pos, index) => {
+                const runnerMesh = new THREE.Mesh(runnerGeometry, runnerMaterial);
+                runnerMesh.position.copy(pos);
+                runnerMesh.castShadow = true;
+                runnerMesh.visible = false; // 初始隱藏
+                scene.add(runnerMesh);
+                runners.push(runnerMesh);
+            });
+        }
+
+        // 更新 3D 跑者的可見性
+        function update3DRunners() {
+            bases.forEach((onBase, index) => {
+                if (runners[index]) {
+                    runners[index].visible = onBase;
+                }
+            });
+        }
+
+        // 視窗大小調整
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        // 遊戲迴圈
+        function animate() {
+            animationFrameId = requestAnimationFrame(animate);
+            if (isGameRunning && isPitching) {
+                updatePitch();
+            }
+            renderer.render(scene, camera);
+        }
+
+        // 啟動投球
+        function startPitch() {
+            if (isPitching) return;
+            
+            hideMessage();
+            isPitching = true;
+            isSwinging = false;
+            
+            // 隨機設定投球速度
+            currentPitchDuration = Math.random() * (MAX_PITCH_DURATION - MIN_PITCH_DURATION) + MIN_PITCH_DURATION;
+            pitchStartTime = Date.now();
+            
+            // 隨機決定球的水平偏移 (Curveball/Slider)
+            pitchEndX = THREE.MathUtils.randFloat(-1.0, 1.0); 
+            pitchBreakX = THREE.MathUtils.randFloat(0.0, 0.5); 
+            // 隨機決定球的垂直偏移 (模擬輕微掉落或上浮)
+            pitchEndY = THREE.MathUtils.randFloat(STRIKE_ZONE_Y_BOTTOM - 0.5, STRIKE_ZONE_Y_TOP + 0.5); 
+
+            // 重置球的位置 (投手丘)
+            ball.position.set(0, 1.5, PITCHER_Z);
+            ball.rotation.set(0, 0, 0); 
+            ball.visible = true;
+
+            // 重置球棒姿勢
+            bat.rotation.y = -Math.PI * 0.8; 
+            bat.rotation.x = Math.PI * 0.1;
+        }
+
+        // 更新投球位置
+        function updatePitch() {
+            const elapsed = Date.now() - pitchStartTime;
+            const progress = elapsed / currentPitchDuration;
+
+            // Z 軸移動 (從遠到近)
+            ball.position.z = PITCHER_Z + (PLAYER_Z - PITCHER_Z) * progress;
+            
+            // Y 軸移動 (模擬輕微垂直變化/投手放球點)
+            ball.position.y = 1.5 + (pitchEndY - 1.5) * progress; 
+            
+            // 實現投球曲線/變化球效果
+            // 曲線變化主要發生在中段
+            const curveFactor = Math.sin(progress * Math.PI) * pitchBreakX;
+            // 結合曲線和目標終點位置
+            ball.position.x = pitchEndX * progress + curveFactor; 
+            
+            // 模擬球的旋轉 
+            ball.rotation.x += 0.1 + (pitchBreakX * 0.1); 
+            ball.rotation.y += 0.05 + (pitchBreakX * 0.05);
+
+            if (elapsed >= currentPitchDuration) {
+                // 球到達本壘板
+                if (!isSwinging) {
+                    // 如果打者沒有揮棒，則檢查是否為好球或壞球
+                    checkStrikeZone(ball.position.x, ball.position.y); 
+                }
+            }
+        }
+        
+        /**
+         * 檢查球是否進入好球區
+         */
+        function checkStrikeZone(ballX, ballY) {
+            // 檢查 X 軸 (水平)
+            const isHorizontalStrike = Math.abs(ballX) <= STRIKE_ZONE_X;
+
+            // 檢查 Y 軸 (垂直)
+            const isVerticalStrike = ballY >= STRIKE_ZONE_Y_BOTTOM && ballY <= STRIKE_ZONE_Y_TOP;
+            
+            // 如果 X 和 Y 都在區域內，就是好球
+            if (isHorizontalStrike && isVerticalStrike) {
+                endPitch('STRIKE');
+            } else {
+                endPitch('BALL');
+            }
+        }
+
+        // 揮棒邏輯
+        function swingBat() {
+            if (!isGameRunning || !isPitching || isSwinging) return;
+
+            isSwinging = true;
+            
+            let hitResult;
+            
+            // 檢查揮棒時機 (球的 Z 軸位置)
+            const currentZ = ball.position.z;
+            
+            // ------------------ 揮棒視覺化 ------------------
+            // 快速旋轉到擊球位置
+            bat.rotation.y = -Math.PI * 0.2; 
+            bat.rotation.x = -Math.PI * 0.2; 
+            
+            // 揮棒動畫結束後，恢復準備姿勢 (時間縮短為 100ms，揮棒更俐落)
+            setTimeout(() => {
+                if (!isPitching) { 
+                    bat.rotation.y = -Math.PI * 0.8; 
+                    bat.rotation.x = Math.PI * 0.1;
+                }
+            }, 100); 
+            // ------------------------------------------------
+
+            if (currentZ >= HIT_ZONE_START_Z && currentZ <= HIT_ZONE_END_Z) {
+                // 擊中區域
+                
+                // 根據擊中位置微調結果 (越靠近中心越好)
+                const hitZoneCenter = (HIT_ZONE_START_Z + HIT_ZONE_END_Z) / 2;
+                const closeness = 1 - Math.abs(currentZ - hitZoneCenter) / ((HIT_ZONE_END_Z - HIT_ZONE_START_Z) / 2); // 0 到 1
+                
+                if (closeness > 0.8) {
+                    hitResult = 'HOME_RUN'; // 完美擊中
+                } else if (closeness > 0.4) {
+                    hitResult = 'HIT'; // 安打
+                } else {
+                    hitResult = 'OUT'; // 軟弱擊球
+                }
+                
+                // 播放擊球動畫
+                launchBall(hitResult); 
+                
+            } else {
+                // 揮棒落空 (直接算好球)
+                hitResult = 'STRIKE';
+                endPitch(hitResult);
+            }
+        }
+
+        // 擊球後的動畫（讓球飛走）
+        function launchBall(result) {
+            let hitVelocity = new THREE.Vector3(0, 0, 0);
+            
+            if (result === 'HOME_RUN') {
+                hitVelocity.set(THREE.MathUtils.randFloatSpread(7), 20, -30); 
+            } else if (result === 'HIT') {
+                hitVelocity.set(THREE.MathUtils.randFloatSpread(3), 5, -10); 
+            } else {
+                hitVelocity.set(THREE.MathUtils.randFloatSpread(2), 2, -5); 
+            }
+
+            const gravity = -9.8; 
+            const launchStartTime = Date.now();
+            const originalPosition = ball.position.clone();
+
+            function flyoutAnimate() {
+                const flyElapsed = (Date.now() - launchStartTime) / 1000; 
+                
+                // 拋物線運動公式
+                ball.position.x = originalPosition.x + hitVelocity.x * flyElapsed;
+                ball.position.y = originalPosition.y + hitVelocity.y * flyElapsed + 0.5 * gravity * flyElapsed * flyElapsed;
+                ball.position.z = originalPosition.z + hitVelocity.z * flyElapsed;
+                
+                // 模擬球旋轉
+                ball.rotation.x += 0.2;
+                ball.rotation.y += 0.1;
+                
+                // 檢查球是否落地或飛出場地 (模擬結果)
+                if (ball.position.y < 0.1 || ball.position.z < PITCHER_Z - 10) {
+                    endPitch(result); 
+                    return;
+                }
+                
+                requestAnimationFrame(flyoutAnimate);
+            }
+            
+            requestAnimationFrame(flyoutAnimate);
+        }
+
+        /**
+         * 純函數：根據推進步數計算新的壘包狀態和得分
+         * @param {number} basesToAdvance - 打者推進的壘包數 (1 for single/walk, 4 for HR, 2 for manual extra base)
+         * @param {boolean[]} currentBases - 當前的壘包狀態 [1B, 2B, 3B]
+         * @param {boolean} isBatterAdvancing - 判斷打者是否上壘/推進 (用於區分盜壘和擊球)
+         * @returns {{runsScored: number, newBases: boolean[]}} 
+         */
+        function calculateAdvance(basesToAdvance, currentBases, isBatterAdvancing = true) {
+            let runsScored = 0;
+            let newBases = [false, false, false]; 
+            
+            // 處理現有跑者移動
+            for (let i = 2; i >= 0; i--) { 
+                if (currentBases[i]) {
+                    const newBaseIndex = i + basesToAdvance;
+                    if (newBaseIndex >= 3) {
+                        runsScored++; 
+                    } else {
+                        // 確保不會將多個跑者推進到同一個壘包
+                        newBases[newBaseIndex] = true; 
+                    }
+                }
+            }
+
+            // 處理打者 (只有在 isBatterAdvancing 為 true 時才計算打者推進)
+            if (isBatterAdvancing) {
+                if (basesToAdvance === 4) {
+                    runsScored++; // 打者也得分 (全壘打)
+                } else if (basesToAdvance >= 1) {
+                    const batterTargetIndex = basesToAdvance - 1; 
+                    if (batterTargetIndex < 3) {
+                        newBases[batterTargetIndex] = true;
+                    } else {
+                        runsScored++;
+                    }
+                }
+            }
+
+            return { runsScored, newBases };
+        }
+
+        /**
+         * 執行壘包狀態更新
+         * @param {number} basesToAdvance - 推進的壘包數
+         * @param {string} outcomeTitle - 顯示標題
+         * @param {boolean} isBatterAdvancing - 打者是否上壘/推進
+         */
+        function executeAdvance(basesToAdvance, outcomeTitle, isBatterAdvancing = true) {
+            const { runsScored, newBases } = calculateAdvance(basesToAdvance, bases, isBatterAdvancing);
+            bases = newBases; // 更新壘包狀態
+            score += runsScored;
+
+            let extraText = runsScored > 0 ? `並獲得 ${runsScored} 分！` : '';
+            if (isBatterAdvancing && basesToAdvance === 4) { // HR
+                score++; // 打者自己的分數
+                extraText = `太棒了！獲得 ${runsScored + 1} 分！`;
+            }
+
+            scoreDisplay.textContent = `得分: ${score}`;
+            updateCountDisplay();
+            
+            // 繼續遊戲：返回投球準備畫面
+            showNextPitchPrompt();
+        }
+
+        // 結束投球回合
+        function endPitch(hitResult) {
+            isPitching = false;
+            ball.visible = false;
+            
+            // 確保揮棒動畫結束後，球棒恢復姿勢
+            if (hitResult === 'STRIKE' || hitResult === 'OUT' || hitResult === 'BALL') {
+                setTimeout(() => {
+                    bat.rotation.y = -Math.PI * 0.8; 
+                    bat.rotation.x = Math.PI * 0.1;
+                }, 100); 
+            }
+            
+            updateScoreboard(hitResult);
+        }
+
+        /**
+         * 顯示投球準備畫面 (包含盜壘按鈕)
+         */
+        function showNextPitchPrompt() {
+            hideMessage(); // 隱藏上一個訊息
+            
+            const hasRunner = bases.some(b => b); // 檢查壘上是否有跑者
+            
+            messageContent.innerHTML = `
+                <h1 class="text-3xl font-extrabold text-blue-700 mb-4">準備投球</h1>
+                <p class="text-lg text-gray-700 mb-4">按下 **空白鍵** 或 **點擊畫面** 揮棒！</p>
+                
+                <div class="flex flex-col sm:flex-row justify-center space-y-3 sm:space-y-0 sm:space-x-4 mt-4">
+                    <button id="start-pitch-button" class="px-6 py-3 bg-blue-600 text-white font-bold text-xl rounded-lg hover:bg-blue-700 transition duration-300 pointer-events-auto shadow-lg">開始投球</button>
+                    ${hasRunner ? 
+                        `<button id="steal-button" class="px-6 py-3 bg-red-600 text-white font-bold text-xl rounded-lg hover:bg-red-700 transition duration-300 pointer-events-auto shadow-lg">盜壘 (風險)</button>` 
+                        : ''}
+                </div>
+            `;
+            
+            document.getElementById('start-pitch-button').onclick = startPitch;
+            if (hasRunner) {
+                document.getElementById('steal-button').onclick = attemptSteal;
+            }
+            messageArea.classList.remove('hidden');
+        }
+
+        // 顯示遊戲訊息 (非遊戲結束，點擊後回到投球準備畫面)
+        function displayMessage(title, text, callback = showNextPitchPrompt) {
+            messageContent.innerHTML = `
+                <h1 class="text-3xl font-extrabold text-blue-700 mb-4">${title}</h1>
+                <p class="text-lg text-gray-700 mb-4">${text}</p>
+                <button id="continue-button" class="mt-4 px-6 py-2 bg-blue-600 text-white font-bold text-xl rounded-lg hover:bg-blue-700 transition duration-300 pointer-events-auto">確定</button>
+            `;
+            document.getElementById('continue-button').onclick = callback;
+            messageArea.classList.remove('hidden');
+        }
+
+        // 隱藏訊息
+        function hideMessage() {
+            messageArea.classList.add('hidden');
+        }
+
+        // 更新好壞球及出局數顯示
+        function updateCountDisplay() {
+            const baseStatus = bases.map(b => b ? '⚾' : '▢').join(' ');
+            outsDisplay.textContent = `好壞球: ${balls}-${strikes} | 壘包: ${baseStatus} | 出局: ${outs} / 3`;
+            update3DRunners();
+        }
+        
+        /**
+         * 嘗試盜壘 (手動)
+         */
+        function attemptSteal() {
+            if (!isGameRunning || isPitching) return;
+
+            hideMessage();
+
+            // 檢查是否有跑者
+            const hasRunner = bases.some(b => b);
+            if (!hasRunner) return; 
+
+            const isSuccess = Math.random() < STOLEN_BASE_SUCCESS_RATE;
+            
+            if (isSuccess) {
+                // 成功：所有跑者推進一壘 (打者不推進: isBatterAdvancing=false)
+                const { runsScored, newBases } = calculateAdvance(1, bases, false);
+                bases = newBases; 
+                score += runsScored;
+
+                scoreDisplay.textContent = `得分: ${score}`;
+                updateCountDisplay();
+
+                const text = runsScored > 0 ? `跑者們成功推進，並獲得 ${runsScored} 分！` : `跑者們全部安全推進一壘。`;
+                displayMessage("盜壘成功！", text);
+
+            } else {
+                // 失敗：最接近本壘的跑者被抓到出局 (Caught Stealing)
+                outs++;
+                
+                let caughtRunnerIndex = -1;
+                let caughtBaseText = "";
+                
+                // 尋找最接近本壘的跑者 (3B -> 2B -> 1B)
+                for(let i = 2; i >= 0; i--) {
+                    if (bases[i]) {
+                        caughtRunnerIndex = i;
+                        caughtBaseText = ["一壘", "二壘", "三壘"][i];
+                        bases[i] = false; // 移除被抓到的跑者
+                        break;
+                    }
+                }
+                
+                updateCountDisplay();
+
+                if (outs >= 3) {
+                    isGameRunning = false;
+                    showGameOver();
+                } else {
+                    const title = "盜壘失敗！";
+                    const text = `${caughtBaseText}跑者被抓到出局！ (${outs} / 3)`;
+                    displayMessage(title, text);
+                }
+            }
+        }
+
+
+        // 更新計分板 (處理自動結果，並在 HIT 時啟動手動跑壘決策)
+        function updateScoreboard(hitResult) {
+            let outcomeTitle = "";
+            let outcomeText = "";
+            let isAtBatOver = false;
+
+            if (hitResult === 'HOME_RUN') {
+                // 全壘打：自動推進 4 壘 (打者推進: isBatterAdvancing=true)
+                executeAdvance(4, "全壘打！", true);
+                isAtBatOver = true;
+                return; 
+            } else if (hitResult === 'HIT') {
+                // 安打：先執行基礎推進 1 壘 (打者推進: isBatterAdvancing=true)
+                const { runsScored, newBases } = calculateAdvance(1, bases, true);
+                bases = newBases;
+                score += runsScored;
+                
+                pendingHitRuns = runsScored; // 儲存基礎推進後的得分
+                
+                outcomeTitle = "安打！";
+                outcomeText = runsScored > 0 ? `成功上壘！並獲得 ${runsScored} 分！` : "成功上壘！";
+                isAtBatOver = true;
+                
+                // 啟動手動跑壘決策流程 (不使用 displayMessage，因為需要額外按鈕)
+                showManualRunningDecision(outcomeTitle, outcomeText);
+                return; 
+            } else if (hitResult === 'OUT') {
+                outs++;
+                isAtBatOver = true;
+                outcomeTitle = "出局！";
+                outcomeText = "揮棒時機稍差，球被接殺。";
+            } else if (hitResult === 'STRIKE') {
+                strikes++;
+                outcomeTitle = "好球！";
+            } else if (hitResult === 'BALL') {
+                balls++;
+                outcomeTitle = "壞球！";
+            }
+
+            // 檢查好球/壞球/出局數的結果
+            if (strikes >= 3) {
+                // 三振出局
+                outs++;
+                isAtBatOver = true;
+                outcomeTitle = "三振！";
+                outcomeText = `累積 ${strikes} 個好球，打者出局！`;
+            } else if (balls >= 4) {
+                // 四壞球保送：自動推進 1 壘 (打者推進: isBatterAdvancing=true)
+                executeAdvance(1, "保送！", true);
+                isAtBatOver = true;
+                return; 
+            }
+
+            // 清空好壞球數（如果打席結束）
+            if (isAtBatOver) {
+                balls = 0; 
+                strikes = 0;
+            } else {
+                // 如果只是好球或壞球，顯示目前的 count
+                outcomeText = hitResult === 'STRIKE' ? `好球！ (${balls}-${strikes})` : `壞球！ (${balls}-${strikes})`;
+            }
+
+            scoreDisplay.textContent = `得分: ${score}`;
+            updateCountDisplay();
+
+            // 檢查遊戲是否結束
+            if (outs >= 3) {
+                isGameRunning = false;
+                showGameOver();
+            } else if (hitResult) {
+                // 結束後返回投球準備畫面
+                displayMessage(outcomeTitle, outcomeText);
+            }
+        }
+
+        // 顯示手動跑壘決策介面
+        function showManualRunningDecision(baseTitle, baseText) {
+            hideMessage(); // 隱藏基礎訊息
+            
+            const currentRunsText = pendingHitRuns > 0 ? ` (已得 ${pendingHitRuns} 分)` : '';
+            
+            messageContent.innerHTML = `
+                <h1 class="text-3xl font-extrabold text-green-600 mb-4">${baseTitle}！${currentRunsText}</h1>
+                <p class="text-xl font-bold text-gray-700 mb-4">跑者狀態: ${bases.map(b => b ? '⚾' : '▢').join(' ')}</p>
+                <p class="text-lg text-gray-700 mb-6">是否要 **嘗試多跑一壘**，將安打拉長？</p>
+                
+                <div class="flex justify-center space-x-4">
+                    <button id="run-button" class="px-6 py-3 bg-yellow-500 text-white font-bold text-lg rounded-lg hover:bg-yellow-600 transition duration-300 pointer-events-auto shadow-lg">是，衝啊！</button>
+                    <button id="stay-button" class="px-6 py-3 bg-blue-600 text-white font-bold text-lg rounded-lg hover:bg-blue-700 transition duration-300 pointer-events-auto shadow-lg">否，留在壘包</button>
+                </div>
+            `;
+            
+            // 這裡的推進不包含打者 (因為打者已計算在基礎推進 1 壘中，現在只推進額外的 1 壘)
+            document.getElementById('run-button').onclick = () => handleManualRun(true); 
+            document.getElementById('stay-button').onclick = () => handleManualRun(false);
+            messageArea.classList.remove('hidden');
+        }
+
+        // 處理手動跑壘的最終決定
+        function handleManualRun(shouldRunExtraBase) {
+            hideMessage();
+            pendingHitRuns = 0; // 清除暫存得分
+
+            if (shouldRunExtraBase) {
+                // 選擇多跑一壘：執行額外 1 壘推進 (打者不推進: isBatterAdvancing=false)
+                executeAdvance(1, "大膽推進！", false); 
+            } else {
+                // 選擇留在壘包：維持現狀，直接進入下一球準備畫面
+                displayMessage("留在壘包", "戰術正確，跑者安全。");
+            }
+        }
+
+        // 顯示遊戲結束畫面
+        function showGameOver() {
+            gameOverArea.classList.remove('hidden');
+            finalScoreDisplay.textContent = `最終得分: ${score}`;
+        }
+        
+        // 遊戲初始化/重置
+        function startGame() {
+            score = 0;
+            outs = 0;
+            balls = 0; 
+            strikes = 0; 
+            bases = [false, false, false]; // 重置壘包
+            pendingHitRuns = 0;
+            
+            isGameRunning = true;
+            isPitching = false;
+            isSwinging = false;
+            scoreDisplay.textContent = `得分: 0`;
+            updateCountDisplay(); 
+            gameOverArea.classList.add('hidden');
+            hideMessage();
+            
+            // 確保主循環只啟動一次
+            if (!animationFrameId) {
+                animate();
+            }
+            showNextPitchPrompt(); // 顯示第一個投球準備畫面
+        }
+
+        // 監聽事件
+        startButton.onclick = startGame;
+        restartButton.onclick = startGame;
+
+        document.addEventListener('keydown', (e) => {
+            if (e.key === ' ' && isGameRunning && isPitching) {
+                e.preventDefault(); 
+                swingBat();
+            }
+        });
+
+        // 點擊畫面揮棒（排除按鈕）
+        container.addEventListener('click', (e) => {
+            // 只有在點擊目標不是按鈕時才執行揮棒
+            if (e.target.tagName !== 'BUTTON' && isGameRunning && isPitching) {
+                swingBat();
+            }
+        });
+
+
+        // 啟動遊戲
+        initThreeJS();
+        animate(); // 啟動主渲染迴圈
+        
+    </script>
+</body>
+</html>
